@@ -58,6 +58,7 @@ Handle ghLeafVisDraw,
 //#include "spc_debug"
 
 ConVar gCvarCommands,
+	gCvarMenuCommands,
 	gCvarBeamRefreshRate,
 	gCvarBeamAlpha,
 	gCvarBeamWidth,
@@ -67,6 +68,18 @@ ConVar gCvarCommands,
 //	gCvarDynamicTimer;
 
 ArrayList gClientsToDraw;
+StringMap gClientsMask; // userid -> bitmask of enabled brush types (0 = nothing shown)
+
+static const char g_sTypeNames[PVIS_COUNT][32] =
+{
+	"PlayerClip+MonsterClip",
+	"MonsterClip",
+	"PlayerClip",
+	"NoDraw"
+};
+
+#define SPC_MASK_ALL ((1 << PVIS_COUNT) - 1)
+
 
 VertsList gFinalVerts[PVIS_COUNT];
 
@@ -98,8 +111,10 @@ Leafvis_t gpVis[PVIS_COUNT];
 public void OnPluginStart()
 {
 	ghShowCookie = RegClientCookie("spc_show", "Enable or disable player clips", CookieAccess_Protected);
+	ghShowCookie = RegClientCookie("spc_show_mask", "Bitmask of shown brush types", CookieAccess_Protected);
 	
 	gCvarCommands = CreateConVar("spc_commands", "sm_showbrushes;sm_showclips;sm_showclipbrushes;sm_showplayerclips;sm_scb;sm_spc", "Available command names for toggling clip brushes visibility. (NOTE: Write command names with \"sm_\" prefix, and don't use ! or any other symbol except A-Z, 0-9 or underline symbol \"_\", also server needs to be restarted to see changes!)")
+	gCvarMenuCommands = CreateConVar("spc_menu_commands", "sm_spcs;sm_showclipssettings;sm_showplayerclipssettings", "Available command names for opening the clip brushes settings menu. (NOTE: Write command names with \"sm_\" prefix, and don't use ! or any other symbol except A-Z, 0-9 or underline symbol \"_\", also server needs to be restarted to see changes!)")
 	gCvarBeamRefreshRate = CreateConVar("spc_beams_refresh_rate", "5.0", "Refresh rate at which beams will be drawn, don't set this to very low value! Map restart needed for this to take effect."/* (NOTE: Works only when \"spc_beams_refreshtime_dynamic\" set to 0)"*/, .hasMin = true, .min = 0.1, .hasMax = true, .max = TEMPENT_MAX_LIFETIME);
 	gCvarBeamAlpha = CreateConVar("spc_beams_alpha", "255", "Alpha value for beams, lower = more transperent. Map restart needed for this to take effect.", .hasMin = true, .hasMax = true, .max = 255.0);
 	gCvarBeamWidth = CreateConVar("spc_beams_width", "1.0", "Beams width, lower = less visible from distance.", .hasMin = true);
@@ -114,6 +129,7 @@ public void OnPluginStart()
 	//LoadTranslations(TRANSLATE_FILENAME);
 	
 	gClientsToDraw = new ArrayList();
+	gClientsMask = new StringMap();
 	
 	gEngineVer = GetEngineVersion();
 	gTickInterval = GetTickInterval();
@@ -183,17 +199,35 @@ public void OnClientCookiesCached(int client)
 	if(IsFakeClient(client) || !gCvarPersist.BoolValue)
 		return;
 	
-	char buff[4];
+	char buff[8];
 	GetClientCookie(client, ghShowCookie, buff, sizeof(buff));
 	
-	if(buff[0] != '\0' && StringToInt(buff) == 1)
-		gClientsToDraw.Push(GetClientUserId(client));
+	if(buff[0] != '\0')
+		SetClientMask(client, StringToInt(buff));
 }
 
-public void RegConsoleCommands()
+void RegConsoleCommands()
 {
 	char buff[1024];
 	gCvarCommands.GetString(buff, sizeof(buff));
+	
+	char buff2[1024];
+	gCvarMenuCommands.GetString(buff2, sizeof(buff2));
+	
+	if(buff[0] == '\0' && buff2[0] == '\0')
+		return;
+	
+	RegCommandsFromString(buff, SM_ShowClipBrushes);
+	RegCommandsFromString(buff2, SM_ShowClipBrushesMenu);
+	
+	gCommandsRegistered = true;
+}
+
+// Registers every command name from the given cvar string with the given callback
+void RegCommandsFromString(const char[] value, ConCmd callback)
+{
+	char buff[1024];
+	strcopy(buff, sizeof(buff), value);
 	
 	if(buff[0] == '\0')
 		return;
@@ -212,9 +246,8 @@ public void RegConsoleCommands()
 	for(int i = 0; i < num; i++)
 	{
 		reg.GetSubString(0, sMatch, sizeof(sMatch), i);
-		RegConsoleCmd(sMatch, SM_ShowClipBrushes, "Shows player clip brushes.");
+		RegConsoleCmd(sMatch, callback, "Shows player clip brushes.");
 	}
-	gCommandsRegistered = true;
 }
 
 public void OnMapStart()
@@ -281,6 +314,10 @@ public void OnMapEnd()
 
 public void OnClientDisconnect(int client)
 {
+	char key[16];
+	IntToString(GetClientUserId(client), key, sizeof(key));
+	gClientsMask.Remove(key);
+	
 	int idx = gClientsToDraw.FindValue(GetClientUserId(client));
 	if(idx != -1)
 		gClientsToDraw.Erase(idx);
@@ -351,7 +388,7 @@ stock float PredictRefreshTime()
 				continue;
 			
 			//FIXME:
-			numclients = FilterClients(clients, numclients, clients2);
+			numclients = FilterClients(clients, numclients, clients2, i);
 			
 			if(numclients == 0)
 				continue;
@@ -397,7 +434,7 @@ public bool DrawClipBrushes()
 				continue;
 			
 			//FIXME:
-			numclients = FilterClients(clients, numclients, clients2);
+			numclients = FilterClients(clients, numclients, clients2, i);
 			
 			if(numclients == 0)
 				continue;
@@ -419,18 +456,64 @@ public bool DrawClipBrushes()
 }
 
 //FIXME:
-stock int FilterClients(const int[] clients, int size, int[] outclients)
+stock int FilterClients(const int[] clients, int size, int[] outclients, int category)
 {
 	int counter;
 	for(int i = 0; i < size; i++)
 	{
-		if(gClientsToDraw.FindValue(GetClientUserId(clients[i])) != -1)
+		if(GetClientMask(clients[i]) & (1 << category))
 		{
 			outclients[counter++] = clients[i];
 		}
 	}
 	
 	return counter;
+}
+
+// Returns the bitmask of enabled brush types for the client (0 = nothing shown)
+stock int GetClientMask(int client)
+{
+	char key[16];
+	IntToString(GetClientUserId(client), key, sizeof(key));
+	
+	int mask;
+	
+	if(gClientsMask.GetValue(key, mask))
+		return mask;
+	
+	return 0;
+}
+
+// Sets the bitmask for the client and keeps gClientsToDraw in sync with it
+void SetClientMask(int client, int mask)
+{
+	char key[16];
+	IntToString(GetClientUserId(client), key, sizeof(key));
+	
+	mask &= SPC_MASK_ALL;
+	
+	if(mask != 0)
+	{
+		gClientsMask.SetValue(key, mask, true);
+		
+		int userid = GetClientUserId(client);
+		if(gClientsToDraw.FindValue(userid) == -1)
+			gClientsToDraw.Push(userid);
+	}
+	else
+	{
+		gClientsMask.Remove(key);
+		
+		int userid = GetClientUserId(client);
+		int idx = gClientsToDraw.FindValue(userid);
+		if(idx != -1)
+			gClientsToDraw.Erase(idx);
+	}
+	
+	// Save the mask as a decimal string so it can be restored later
+	char buff[8];
+	IntToString(mask, buff, sizeof(buff));
+	SetClientCookie(client, ghShowCookie, buff);
 }
 
 stock int GetMaxTempEntsCount()
@@ -461,21 +544,86 @@ stock void GetClientsToDraw(int[] clients, int size)
 
 public Action SM_ShowClipBrushes(int client, int args)
 {
+	// Toggle all types at once, like the original behavior
 	int idx = gClientsToDraw.FindValue(GetClientUserId(client));
 	if(idx != -1)
 	{
-		gClientsToDraw.Erase(idx);
+		SetClientMask(client, 0);
 		Shavit_PrintToChat(client, "Playerclips and NoDraw now %sdisabled", g_sChatStrings.sWarning);
 	}
 	else
 	{
-		gClientsToDraw.Push(GetClientUserId(client));
+		SetClientMask(client, SPC_MASK_ALL);
 		Shavit_PrintToChat(client, "Playerclips and NoDraw now %senabled", g_sChatStrings.sVariable);
 	}
 	
-	SetClientCookie(client, ghShowCookie, idx == -1 ? "1" : "0");
-	
 	return Plugin_Handled;
+}
+
+
+public Action SM_ShowClipBrushesMenu(int client, int args)
+{
+	ShowClipBrushesMenu(client);
+	return Plugin_Handled;
+}
+
+void ShowClipBrushesMenu(int client)
+{
+	Menu menu = new Menu(MenuHandler_ClipBrushes);
+	menu.SetTitle("Show Player Clips\n \n");
+	
+	int mask = GetClientMask(client);
+	char display[64], info[4];
+	
+	// First item - toggle everything at once
+	Format(display, sizeof(display), "%s Show All", mask == SPC_MASK_ALL ? "[X]" : "[  ]");
+	menu.AddItem("all", display);
+	
+	// One toggle item per brush type
+	for(int i = 0; i < PVIS_COUNT; i++)
+	{
+		Format(display, sizeof(display), "%s %s", (mask & (1 << i)) ? "[X]" : "[  ]", g_sTypeNames[i]);
+		IntToString(i, info, sizeof(info));
+		menu.AddItem(info, display);
+	}
+	
+	menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int MenuHandler_ClipBrushes(Menu menu, MenuAction action, int client, int item)
+{
+	switch(action)
+	{
+		case MenuAction_Select:
+		{
+			char info[4];
+			menu.GetItem(item, info, sizeof(info));
+			
+			int mask = GetClientMask(client);
+			
+			if(StrEqual(info, "all"))
+			{
+				// Toggle everything: enable all if not fully enabled, disable all otherwise
+				mask = (mask == SPC_MASK_ALL) ? 0 : SPC_MASK_ALL;
+			}
+			else
+			{
+				// Flip the single type bit
+				mask ^= (1 << StringToInt(info));
+			}
+			
+			SetClientMask(client, mask);
+			
+			// Redraw the menu so the toggles show the new state
+			ShowClipBrushesMenu(client);
+		}
+		case MenuAction_End:
+		{
+			delete menu;
+		}
+	}
+	
+	return 0;
 }
 
 void GetOSType(Handle gconf)
